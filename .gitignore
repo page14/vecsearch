@@ -1,6 +1,5 @@
 build/
-test_*
-!tests/
+/test_*
 data/
 screenshots/
 *.o
