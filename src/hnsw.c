@@ -1,9 +1,16 @@
 /* HNSW approximate nearest-neighbor index (Malkov & Yashunin, 2016).
  * Every vector is a graph node; search walks greedily from a sparse top level down to level 0. */
+#define _POSIX_C_SOURCE 200809L   /* for sysconf() */
 #include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "vs.h"
+
+/* Growable binary min-heap: candidates to explore, nearest on top. */
+typedef struct { vs_result *items; int size, cap; } minheap;
 
 struct vs_hnsw {
     int dim;
@@ -18,7 +25,22 @@ struct vs_hnsw {
     int64_t entry_point;      /* -1 when empty */
     int max_level;
     uint64_t rng;
-    vs_visited visited;       /* scratch for insert */
+    /* Insert scratch, reused for every add so building does not malloc per node. */
+    vs_visited visited;
+    minheap cand;
+    vs_topk W;
+    vs_result *cands;
+};
+
+/* Buffers one search needs. Each thread owns one, so searches share nothing writable. */
+struct vs_scratch {
+    vs_visited vis;
+    minheap cand;
+    vs_topk W;
+    vs_result *all;
+    int all_cap;
+    float *qn;
+    int qn_cap;
 };
 
 /* The only place that knows the link layout: returns [count, id, id, ...]. */
@@ -67,6 +89,12 @@ vs_hnsw *vs_hnsw_create(int dim, vs_metric metric, int M, int ef_construction, u
     h->entry_point = -1;
     h->max_level = -1;
     h->rng = seed ? seed : 0x9E3779B97F4A7C15ULL;
+    h->cands = malloc(sizeof(vs_result) * (size_t)ef_construction);
+    if (!h->cands || vs_topk_init(&h->W, ef_construction)) {
+        free(h->cands);
+        free(h);
+        return NULL;
+    }
     return h;
 }
 
@@ -78,6 +106,9 @@ void vs_hnsw_free(vs_hnsw *h) {
     free(h->levels);
     free(h->vectors);
     vs_visited_free(&h->visited);
+    free(h->cand.items);
+    vs_topk_free(&h->W);
+    free(h->cands);
     free(h);
 }
 
@@ -108,9 +139,6 @@ static int reserve(vs_hnsw *h, size_t need) {
 }
 
 /* ---------- search ---------- */
-
-/* Growable binary min-heap: candidates to explore, nearest on top. */
-typedef struct { vs_result *items; int size, cap; } minheap;
 
 static int mh_push(minheap *m, int64_t id, float d) {
     if (m->size == m->cap) {
@@ -161,32 +189,36 @@ static int64_t greedy_search(const vs_hnsw *h, const float *q, int64_t cur, floa
 }
 
 /* Best-first search on one level (Algorithm 2). `results` must be empty with capacity ef;
- * on return it holds the ef nearest nodes found. Returns 0, or -1 if out of memory. */
+ * on return it holds the ef nearest nodes found. `cand` is a reusable candidate heap.
+ * Returns 0, or -1 if out of memory. */
 static int search_layer(const vs_hnsw *h, const float *q, int64_t entry, float entry_dist,
-                        int level, vs_visited *vis, vs_topk *results) {
-    minheap cand = {0};
+                        int level, vs_visited *vis, minheap *cand, vs_topk *results) {
+    cand->size = 0;
     vs_visited_reset(vis);
     vs_visited_test_and_set(vis, entry);
-    if (mh_push(&cand, entry, entry_dist)) return -1;
+    if (mh_push(cand, entry, entry_dist)) return -1;
     vs_topk_push(results, entry, entry_dist);
 
-    while (cand.size > 0) {
-        vs_result c = mh_pop(&cand);
+    while (cand->size > 0) {
+        vs_result c = mh_pop(cand);
         /* Nearest unexplored node is worse than everything kept: nothing left can help. */
         if (results->size == results->cap && c.dist > results->items[0].dist) break;
 
         const int32_t *nb = links_of(h, c.id, level);
-        for (int j = 1; j <= nb[0]; j++) {
+        int cnt = nb[0];
+        if (cnt > 0) __builtin_prefetch(vec_of(h, nb[1]));
+        for (int j = 1; j <= cnt; j++) {
+            /* Start loading the next neighbor's vector while this one is computed. */
+            if (j < cnt) __builtin_prefetch(vec_of(h, nb[j + 1]));
             int64_t e = nb[j];
             if (vs_visited_test_and_set(vis, e)) continue;
             float d = dist(h, q, e);
             if (results->size < results->cap || d < results->items[0].dist) {
-                if (mh_push(&cand, e, d)) { free(cand.items); return -1; }
+                if (mh_push(cand, e, d)) return -1;
                 vs_topk_push(results, e, d);      /* evicts the worst when full */
             }
         }
     }
-    free(cand.items);
     return 0;
 }
 
@@ -197,9 +229,11 @@ static int search_layer(const vs_hnsw *h, const float *q, int64_t entry, float e
  * directions. Fills any remaining slots with the nearest skipped candidates. Returns count. */
 static int select_neighbors(const vs_hnsw *h, const vs_result *cands, int n_cands, int m,
                             int32_t *out) {
-    int kept = 0;
-    char *used = calloc((size_t)n_cands, 1);
+    char stack_used[512];
+    char *used = n_cands <= 512 ? stack_used : malloc((size_t)n_cands);
     if (!used) return 0;
+    memset(used, 0, (size_t)n_cands);
+    int kept = 0;
     for (int i = 0; i < n_cands && kept < m; i++) {
         const float *ci = vec_of(h, cands[i].id);
         int diverse = 1;
@@ -209,7 +243,7 @@ static int select_neighbors(const vs_hnsw *h, const vs_result *cands, int n_cand
     }
     for (int i = 0; i < n_cands && kept < m; i++)        /* keepPrunedConnections */
         if (!used[i]) out[kept++] = (int32_t)cands[i].id;
-    free(used);
+    if (used != stack_used) free(used);
     return kept;
 }
 
@@ -229,14 +263,15 @@ static int connect(vs_hnsw *h, int64_t base, int64_t newid, int level) {
         l[0]++;
         return 0;
     }
-    vs_result *c = malloc(sizeof(vs_result) * (size_t)(mmax + 1));
-    if (!c) return -1;
+    vs_result c[129];                             /* mmax + 1 fits for M up to 64 */
+    vs_result *cp = mmax + 1 <= 129 ? c : malloc(sizeof(vs_result) * (size_t)(mmax + 1));
+    if (!cp) return -1;
     const float *bv = vec_of(h, base);
-    for (int j = 0; j < mmax; j++) c[j] = (vs_result){l[1 + j], dist(h, bv, l[1 + j])};
-    c[mmax] = (vs_result){newid, dist(h, bv, newid)};
-    qsort(c, (size_t)mmax + 1, sizeof *c, cmp_dist);
-    l[0] = select_neighbors(h, c, mmax + 1, mmax, l + 1);
-    free(c);
+    for (int j = 0; j < mmax; j++) cp[j] = (vs_result){l[1 + j], dist(h, bv, l[1 + j])};
+    cp[mmax] = (vs_result){newid, dist(h, bv, newid)};
+    qsort(cp, (size_t)mmax + 1, sizeof *cp, cmp_dist);
+    l[0] = select_neighbors(h, cp, mmax + 1, mmax, l + 1);
+    if (cp != c) free(cp);
     return 0;
 }
 
@@ -271,28 +306,19 @@ int64_t vs_hnsw_add(vs_hnsw *h, const float *vec) {
     for (int lev = h->max_level; lev > L; lev--)
         cur = greedy_search(h, v, cur, &cur_d, lev);
 
-    vs_topk W;
-    if (vs_topk_init(&W, h->ef_construction)) return -1;
-    vs_result *cands = malloc(sizeof(vs_result) * (size_t)h->ef_construction);
-    if (!cands) { vs_topk_free(&W); return -1; }
-
     int top = L < h->max_level ? L : h->max_level;
     for (int lev = top; lev >= 0; lev--) {
-        if (search_layer(h, v, cur, cur_d, lev, &h->visited, &W)) { id = -1; break; }
-        int nc = vs_topk_drain(&W, cands);       /* nearest first; W is empty again */
+        if (search_layer(h, v, cur, cur_d, lev, &h->visited, &h->cand, &h->W)) return -1;
+        int nc = vs_topk_drain(&h->W, h->cands);  /* nearest first; W is empty again */
 
         int32_t *mine = links_of(h, id, lev);
-        mine[0] = select_neighbors(h, cands, nc, h->M, mine + 1);
+        mine[0] = select_neighbors(h, h->cands, nc, h->M, mine + 1);
         for (int j = 1; j <= mine[0]; j++)        /* make every link two-way */
-            if (connect(h, mine[j], id, lev)) { id = -1; break; }
-        if (id < 0) break;
+            if (connect(h, mine[j], id, lev)) return -1;
 
-        cur = cands[0].id;                        /* start the next level from the nearest */
-        cur_d = cands[0].dist;
+        cur = h->cands[0].id;                     /* start the next level from the nearest */
+        cur_d = h->cands[0].dist;
     }
-    free(cands);
-    vs_topk_free(&W);
-    if (id < 0) return -1;
 
     if (L > h->max_level) {                       /* new tallest node becomes the entry */
         h->entry_point = id;
@@ -322,40 +348,128 @@ int vs_hnsw_check(const vs_hnsw *h) {
 
 /* ---------- query ---------- */
 
-int vs_hnsw_search(const vs_hnsw *h, const float *query, int k, int ef, vs_result *out) {
-    if (!h || !query || !out || k <= 0) return -1;
+vs_scratch *vs_scratch_create(void) { return calloc(1, sizeof(vs_scratch)); }
+
+void vs_scratch_free(vs_scratch *s) {
+    if (!s) return;
+    vs_visited_free(&s->vis);
+    free(s->cand.items);
+    vs_topk_free(&s->W);
+    free(s->all);
+    free(s->qn);
+    free(s);
+}
+
+int vs_hnsw_search_scratch(const vs_hnsw *h, const float *query, int k, int ef,
+                           vs_result *out, vs_scratch *s) {
+    if (!h || !query || !out || !s || k <= 0) return -1;
     if (h->entry_point < 0) return 0;
     if (ef < k) ef = k;
 
-    const float *q = query;
-    float *qn = NULL;
-    if (h->metric == VS_COSINE) {
-        qn = malloc(sizeof(float) * (size_t)h->dim);
-        if (!qn) return -1;
-        memcpy(qn, query, sizeof(float) * (size_t)h->dim);
-        vs_normalize(qn, h->dim);
-        q = qn;
+    /* Size the reusable buffers; after the first query these checks do nothing. */
+    if (vs_visited_grow(&s->vis, h->n)) return -1;
+    if (s->W.cap != ef) {
+        vs_topk_free(&s->W);
+        if (vs_topk_init(&s->W, ef)) return -1;
+    }
+    if (s->all_cap < ef) {
+        vs_result *p = realloc(s->all, sizeof(vs_result) * (size_t)ef);
+        if (!p) return -1;
+        s->all = p;
+        s->all_cap = ef;
     }
 
-    /* A visited set per call keeps search const and simple. Day 3 reuses one per thread. */
-    vs_visited vis = {0};
-    vs_topk W = {0};
-    vs_result *all = malloc(sizeof(vs_result) * (size_t)ef);
-    int got = -1;
-    if (all && vs_visited_grow(&vis, h->n) == 0 && vs_topk_init(&W, ef) == 0) {
-        int64_t cur = h->entry_point;
-        float cur_d = dist(h, q, cur);
-        for (int lev = h->max_level; lev > 0; lev--)
-            cur = greedy_search(h, q, cur, &cur_d, lev);
-        if (search_layer(h, q, cur, cur_d, 0, &vis, &W) == 0) {
-            int nw = vs_topk_drain(&W, all);
-            got = nw < k ? nw : k;
-            memcpy(out, all, sizeof(vs_result) * (size_t)got);
+    const float *q = query;
+    if (h->metric == VS_COSINE) {
+        if (s->qn_cap < h->dim) {
+            float *p = realloc(s->qn, sizeof(float) * (size_t)h->dim);
+            if (!p) return -1;
+            s->qn = p;
+            s->qn_cap = h->dim;
+        }
+        memcpy(s->qn, query, sizeof(float) * (size_t)h->dim);
+        vs_normalize(s->qn, h->dim);
+        q = s->qn;
+    }
+
+    int64_t cur = h->entry_point;
+    float cur_d = dist(h, q, cur);
+    for (int lev = h->max_level; lev > 0; lev--)
+        cur = greedy_search(h, q, cur, &cur_d, lev);
+    if (search_layer(h, q, cur, cur_d, 0, &s->vis, &s->cand, &s->W)) {
+        s->W.size = 0;
+        return -1;
+    }
+    int nw = vs_topk_drain(&s->W, s->all);
+    int got = nw < k ? nw : k;
+    memcpy(out, s->all, sizeof(vs_result) * (size_t)got);
+    return got;
+}
+
+int vs_hnsw_search(const vs_hnsw *h, const float *query, int k, int ef, vs_result *out) {
+    vs_scratch *s = vs_scratch_create();
+    if (!s) return -1;
+    int got = vs_hnsw_search_scratch(h, query, k, ef, out, s);
+    vs_scratch_free(s);
+    return got;
+}
+
+/* ---------- batch search on several threads ---------- */
+
+typedef struct {
+    const vs_hnsw *h;
+    const float *queries;
+    size_t nq;
+    int k, ef;
+    vs_result *out;
+    atomic_size_t next;        /* next unclaimed query index, shared by all threads */
+    atomic_int failed;
+} batch_job;
+
+#define BATCH_BLOCK 16         /* queries claimed per grab: few atomics, good balance */
+
+static void *batch_worker(void *arg) {
+    batch_job *job = arg;
+    vs_scratch *s = vs_scratch_create();
+    if (!s) { atomic_store(&job->failed, 1); return NULL; }
+    for (;;) {
+        size_t start = atomic_fetch_add(&job->next, BATCH_BLOCK);
+        if (start >= job->nq) break;
+        size_t end = start + BATCH_BLOCK < job->nq ? start + BATCH_BLOCK : job->nq;
+        for (size_t q = start; q < end; q++) {
+            vs_result *o = job->out + q * (size_t)job->k;
+            int got = vs_hnsw_search_scratch(job->h, job->queries + q * (size_t)job->h->dim,
+                                             job->k, job->ef, o, s);
+            if (got < 0) { atomic_store(&job->failed, 1); got = 0; }
+            for (int j = got; j < job->k; j++) o[j] = (vs_result){-1, INFINITY};
         }
     }
-    vs_topk_free(&W);
-    vs_visited_free(&vis);
-    free(all);
-    free(qn);
-    return got;
+    vs_scratch_free(s);
+    return NULL;
+}
+
+int vs_hnsw_search_batch(const vs_hnsw *h, const float *queries, size_t nq, int k, int ef,
+                         vs_result *out, int n_threads) {
+    if (!h || !queries || !out || k <= 0) return -1;
+    if (n_threads <= 0) {
+        long cores = sysconf(_SC_NPROCESSORS_ONLN);
+        n_threads = cores > 0 ? (int)cores : 1;
+    }
+    if (n_threads > 256) n_threads = 256;
+
+    batch_job job = {.h = h, .queries = queries, .nq = nq, .k = k, .ef = ef, .out = out};
+    atomic_init(&job.next, 0);
+    atomic_init(&job.failed, 0);
+
+    if (n_threads == 1) {                         /* no thread overhead for one worker */
+        batch_worker(&job);
+    } else {
+        pthread_t tids[256];
+        int started = 0;
+        for (; started < n_threads; started++)
+            if (pthread_create(&tids[started], NULL, batch_worker, &job)) break;
+        if (started == 0) batch_worker(&job);     /* could not start threads: run inline */
+        for (int t = 0; t < started; t++) pthread_join(tids[t], NULL);
+    }
+    return atomic_load(&job.failed) ? -1 : 0;
 }

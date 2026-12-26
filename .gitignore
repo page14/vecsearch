@@ -5,3 +5,5 @@ screenshots/
 *.o
 *.fvecs
 *.ivecs
+.venv/
+__pycache__/

@@ -9,6 +9,10 @@
 float vs_l2sq(const float *a, const float *b, int dim); //this is the squared euclidean distance
 float vs_dot(const float *a, const float *b, int dim); //this is the dot produict
 void vs_normalize(float *v, int dim); //scale v to length 1, in its place
+/* Scalar reference versions (the plain loops); vs_l2sq/vs_dot use SIMD when available. */
+float vs_l2sq_scalar(const float *a, const float *b, int dim);
+float vs_dot_scalar(const float *a, const float *b, int dim);
+const char *vs_simd_name(void);   /* "AVX2+FMA", "NEON" or "scalar" */
 
 //bounded for top-k heap
 typedef struct{
@@ -73,5 +77,18 @@ size_t   vs_hnsw_size(const vs_hnsw *h);
 int      vs_random_level(uint64_t *state, double mL);
 /* Checks graph invariants; returns 0 if the graph is valid, a negative code otherwise. */
 int      vs_hnsw_check(const vs_hnsw *h);
+
+/* ---------- per-thread search scratch and batch search (Day 3) ---------- */
+typedef struct vs_scratch vs_scratch;   /* visited set + heaps one search needs; one per thread */
+
+vs_scratch *vs_scratch_create(void);
+void        vs_scratch_free(vs_scratch *s);
+/* Same as vs_hnsw_search, but reuses the buffers in s instead of allocating new ones. */
+int vs_hnsw_search_scratch(const vs_hnsw *h, const float *query, int k, int ef,
+                           vs_result *out, vs_scratch *s);
+/* Searches nq queries (row-major) on n_threads threads (0 = all cores). out holds nq * k
+ * results; slots past the number found get id -1. Returns 0 on success, -1 on error. */
+int vs_hnsw_search_batch(const vs_hnsw *h, const float *queries, size_t nq, int k, int ef,
+                         vs_result *out, int n_threads);
 
 #endif

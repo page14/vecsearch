@@ -51,6 +51,7 @@ int main(int argc, char **argv) {
         queries = random_vecs(nq, dim);
     }
     printf("dataset: %zu vectors x %d dims, %zu queries, k=%d\n", n, dim, nq, k);
+    printf("distance kernels: %s\n", vs_simd_name());
 
     double t0 = now();
     vs_flat *idx = vs_flat_create(dim, VS_L2);
