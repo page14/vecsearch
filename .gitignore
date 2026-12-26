@@ -1,0 +1,8 @@
+build/
+test_*
+!tests/
+data/
+screenshots/
+*.o
+*.fvecs
+*.ivecs

@@ -1,0 +1,77 @@
+/* vs.h - public API for vecsearch, small vector search engine. */
+#ifndef VS_H
+#define VS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+//for distance .c
+float vs_l2sq(const float *a, const float *b, int dim); //this is the squared euclidean distance
+float vs_dot(const float *a, const float *b, int dim); //this is the dot produict
+void vs_normalize(float *v, int dim); //scale v to length 1, in its place
+
+//bounded for top-k heap
+typedef struct{
+    int64_t id; /*id of the stored vector*/
+    float dist; /*distance to the query(question), smaller means closer*/
+} vs_result;
+
+typedef struct {
+    vs_result *items; /* max-heap on distamce: items[0] is te worst kept*/
+    int size, cap;
+} vs_topk;
+
+int vs_topk_init(vs_topk *h, int k);
+void vs_topk_free(vs_topk *h);
+void vs_topk_push(vs_topk *h, int64_t id, float dist);
+/*this sorts ascending by dist into out, returns count, emptier heap*/
+int vs_topk_drain(vs_topk *h, vs_result *out);
+
+typedef enum {
+    VS_L2 = 0,
+    VS_COSINE = 1
+} vs_metric;
+
+typedef struct vs_flat vs_flat;
+vs_flat *vs_flat_create(int dim, vs_metric metric);
+void vs_flat_free(vs_flat *idx);
+//adds n vectors laid out row-major, returns 0 on success
+
+int vs_flat_add(vs_flat *idx, const float *vecs, size_t n);
+size_t vs_flat_size(const vs_flat *idx);
+int vs_flat_search(const vs_flat *idx, const float *query, int k, vs_result *out);
+
+
+
+float *vs_read_fvecs(const char *path, size_t *n, int *dim);
+int32_t *vs_read_ivecs(const char *path, size_t *n, int *dim);
+
+
+/* ---------- visited set for graph search (visited.c) ---------- */
+typedef struct {
+    uint32_t *tag;   /* node i is visited when tag[i] == cur */
+    uint32_t cur;
+    size_t cap;
+} vs_visited;
+
+int  vs_visited_grow(vs_visited *v, size_t cap);   /* make room for ids < cap; 0 on success */
+void vs_visited_free(vs_visited *v);
+void vs_visited_reset(vs_visited *v);              /* forget all marks in O(1) */
+int  vs_visited_test_and_set(vs_visited *v, int64_t id);  /* 1 if already visited */
+
+/* ---------- HNSW approximate index (hnsw.c) ---------- */
+typedef struct vs_hnsw vs_hnsw;   /* opaque: fields live in hnsw.c only */
+
+/* M = links per node on upper levels (2*M on level 0); ef_construction = build-time beam width. */
+vs_hnsw *vs_hnsw_create(int dim, vs_metric metric, int M, int ef_construction, uint64_t seed);
+void     vs_hnsw_free(vs_hnsw *h);
+int64_t  vs_hnsw_add(vs_hnsw *h, const float *vec);      /* returns the new id, -1 on error */
+/* Writes up to k results, closest first. ef = search beam width (raised to k if smaller). */
+int      vs_hnsw_search(const vs_hnsw *h, const float *query, int k, int ef, vs_result *out);
+size_t   vs_hnsw_size(const vs_hnsw *h);
+/* Random level for a new node: floor(-ln(U) * mL), U uniform in (0, 1]. */
+int      vs_random_level(uint64_t *state, double mL);
+/* Checks graph invariants; returns 0 if the graph is valid, a negative code otherwise. */
+int      vs_hnsw_check(const vs_hnsw *h);
+
+#endif
