@@ -7,3 +7,6 @@ screenshots/
 *.ivecs
 .venv/
 __pycache__/
+*.vsi
+*.vsi.tmp
+.pytest_cache/

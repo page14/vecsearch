@@ -91,4 +91,23 @@ int vs_hnsw_search_scratch(const vs_hnsw *h, const float *query, int k, int ef,
 int vs_hnsw_search_batch(const vs_hnsw *h, const float *queries, size_t nq, int k, int ef,
                          vs_result *out, int n_threads);
 
+/* ---------- persistence (persist.c, Day 4) ---------- */
+/* Writes the index to path (via path.tmp + rename, so a crash never leaves a half file).
+ * Returns 0 on success. */
+int      vs_hnsw_save(const vs_hnsw *h, const char *path);
+/* Opens a saved index with mmap: instant, and pages load from disk only when searched.
+ * The loaded index is read-only (vs_hnsw_add returns -1). Returns NULL if the file is
+ * missing, truncated or corrupt. */
+vs_hnsw *vs_hnsw_load(const char *path);
+
+/* ---------- helpers for language bindings (Day 4) ---------- */
+int       vs_hnsw_dim(const vs_hnsw *h);
+vs_metric vs_hnsw_metric(const vs_hnsw *h);
+int       vs_hnsw_is_readonly(const vs_hnsw *h);
+/* Adds n vectors; writes their ids to ids_out (may be NULL). Returns 0 on success. */
+int vs_hnsw_add_batch(vs_hnsw *h, const float *vecs, size_t n, int64_t *ids_out);
+/* Like vs_hnsw_search_batch, but ids and distances go to two separate nq * k arrays. */
+int vs_hnsw_search_batch_ids(const vs_hnsw *h, const float *queries, size_t nq, int k, int ef,
+                             int64_t *ids_out, float *dists_out, int n_threads);
+
 #endif

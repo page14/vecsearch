@@ -7,41 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include "vs.h"
-
-/* Growable binary min-heap: candidates to explore, nearest on top. */
-typedef struct { vs_result *items; int size, cap; } minheap;
-
-struct vs_hnsw {
-    int dim;
-    vs_metric metric;
-    int M, M0, ef_construction;
-    double mL;                /* level multiplier: 1 / ln(M) */
-    size_t n, cap;
-    float *vectors;           /* n * dim floats, row-major */
-    int *levels;              /* top level of each node */
-    int32_t *links0;          /* level 0: (M0 + 1) ints per node = [count, id, id, ...] */
-    int32_t **upper;          /* levels 1..L: L * (M + 1) ints per node, NULL if L == 0 */
-    int64_t entry_point;      /* -1 when empty */
-    int max_level;
-    uint64_t rng;
-    /* Insert scratch, reused for every add so building does not malloc per node. */
-    vs_visited visited;
-    minheap cand;
-    vs_topk W;
-    vs_result *cands;
-};
-
-/* Buffers one search needs. Each thread owns one, so searches share nothing writable. */
-struct vs_scratch {
-    vs_visited vis;
-    minheap cand;
-    vs_topk W;
-    vs_result *all;
-    int all_cap;
-    float *qn;
-    int qn_cap;
-};
+#include <sys/mman.h>
+#include "hnsw_internal.h"
 
 /* The only place that knows the link layout: returns [count, id, id, ...]. */
 static int32_t *links_of(const vs_hnsw *h, int64_t node, int level) {
@@ -100,11 +67,17 @@ vs_hnsw *vs_hnsw_create(int dim, vs_metric metric, int M, int ef_construction, u
 
 void vs_hnsw_free(vs_hnsw *h) {
     if (!h) return;
-    for (size_t i = 0; i < h->n; i++) free(h->upper[i]);
-    free(h->upper);
-    free(h->links0);
-    free(h->levels);
-    free(h->vectors);
+    if (h->mapped) {
+        /* Vectors and links live in the mapped file; only the pointer table is ours. */
+        munmap(h->map_base, h->map_len);
+        free(h->upper);
+    } else {
+        for (size_t i = 0; i < h->n; i++) free(h->upper[i]);
+        free(h->upper);
+        free(h->links0);
+        free(h->levels);
+        free(h->vectors);
+    }
     vs_visited_free(&h->visited);
     free(h->cand.items);
     vs_topk_free(&h->W);
@@ -276,7 +249,7 @@ static int connect(vs_hnsw *h, int64_t base, int64_t newid, int level) {
 }
 
 int64_t vs_hnsw_add(vs_hnsw *h, const float *vec) {
-    if (!h || !vec) return -1;
+    if (!h || !vec || h->mapped) return -1;       /* a loaded (mmap) index is read-only */
     if (reserve(h, h->n + 1)) return -1;
 
     int64_t id = (int64_t)h->n;
@@ -472,4 +445,34 @@ int vs_hnsw_search_batch(const vs_hnsw *h, const float *queries, size_t nq, int 
         for (int t = 0; t < started; t++) pthread_join(tids[t], NULL);
     }
     return atomic_load(&job.failed) ? -1 : 0;
+}
+
+/* ---------- small helpers for bindings (Day 4) ---------- */
+
+int vs_hnsw_dim(const vs_hnsw *h) { return h ? h->dim : 0; }
+vs_metric vs_hnsw_metric(const vs_hnsw *h) { return h ? h->metric : VS_L2; }
+int vs_hnsw_is_readonly(const vs_hnsw *h) { return h ? h->mapped : 1; }
+
+int vs_hnsw_add_batch(vs_hnsw *h, const float *vecs, size_t n, int64_t *ids_out) {
+    if (!h || (!vecs && n)) return -1;
+    for (size_t i = 0; i < n; i++) {
+        int64_t id = vs_hnsw_add(h, vecs + i * (size_t)h->dim);
+        if (id < 0) return -1;
+        if (ids_out) ids_out[i] = id;
+    }
+    return 0;
+}
+
+int vs_hnsw_search_batch_ids(const vs_hnsw *h, const float *queries, size_t nq, int k, int ef,
+                             int64_t *ids_out, float *dists_out, int n_threads) {
+    if (!h || !queries || !ids_out || !dists_out || k <= 0) return -1;
+    vs_result *res = malloc(sizeof(vs_result) * nq * (size_t)k);
+    if (!res && nq) return -1;
+    int rc = vs_hnsw_search_batch(h, queries, nq, k, ef, res, n_threads);
+    for (size_t i = 0; i < nq * (size_t)k; i++) {
+        ids_out[i] = res[i].id;
+        dists_out[i] = res[i].dist;
+    }
+    free(res);
+    return rc;
 }

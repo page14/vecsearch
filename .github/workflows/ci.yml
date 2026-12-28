@@ -1,0 +1,32 @@
+# Runs on every push and pull request: build, C tests, sanitizers, Python tests.
+name: CI
+
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python packages
+        run: pip install numpy pytest
+
+      - name: Build
+        run: make
+
+      - name: C tests
+        run: make test
+
+      - name: AddressSanitizer + UBSan
+        run: make asan
+
+      - name: ThreadSanitizer
+        run: make tsan
+
+      - name: Python tests
+        run: make && make pytest
