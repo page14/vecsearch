@@ -40,7 +40,7 @@ test: $(TESTS)
 
 # Python tests: pip install -r requirements.txt
 pytest: $(SHLIB)
-	PYTHONPATH=python:. python3 -m pytest -q python/tests service/tests
+	PYTHONPATH=python:. python3 -m pytest -q python/tests service/tests rag/tests
 
 # Debug build with AddressSanitizer + UBSan: make asan
 asan:
