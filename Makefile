@@ -9,7 +9,7 @@ LIB   = build/libvecsearch.a
 SHLIB = build/libvecsearch.so
 TESTS = build/test_distance build/test_topk build/test_flat build/test_io \
         build/test_level build/test_visited build/test_hnsw \
-        build/test_simd build/test_batch build/test_persist
+        build/test_simd build/test_batch build/test_persist build/test_filter build/test_concurrent
 
 all: $(LIB) $(SHLIB) $(TESTS) build/bench_flat build/bench_hnsw
 
@@ -38,9 +38,9 @@ build:
 test: $(TESTS)
 	@for t in $(TESTS); do ./$$t || exit 1; done
 
-# Python tests: needs numpy and pytest (pip install numpy pytest)
+# Python tests: pip install -r requirements.txt
 pytest: $(SHLIB)
-	PYTHONPATH=python python3 -m pytest -q python/tests
+	PYTHONPATH=python:. python3 -m pytest -q python/tests service/tests
 
 # Debug build with AddressSanitizer + UBSan: make asan
 asan:
@@ -53,8 +53,9 @@ asan:
 tsan:
 	$(MAKE) clean
 	$(MAKE) CFLAGS="-O1 -g -march=native -std=c11 -Wall -Wextra -pthread -fsanitize=thread" \
-	        LDLIBS="-lm -pthread -fsanitize=thread" build/test_batch
+	        LDLIBS="-lm -pthread -fsanitize=thread" build/test_batch build/test_concurrent
 	./build/test_batch
+	./build/test_concurrent
 	$(MAKE) clean
 
 bench: build/bench_flat

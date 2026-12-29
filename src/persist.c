@@ -7,6 +7,7 @@
  *   links0       n * (M0 + 1) int32          [count, id, id, ...] per node
  *   upper_index  n int64                     offset into upper (in int32s), -1 if level 0
  *   upper        sum(level * (M + 1)) int32  levels 1..L of each node, back to back
+ *   deleted      n uint8                     1 = deleted (format version 2, Day 5)
  * Every section starts at a 64-byte-aligned offset, so the mapped arrays are aligned. */
 #define _POSIX_C_SOURCE 200809L
 #include <fcntl.h>
@@ -19,7 +20,7 @@
 #include "hnsw_internal.h"
 
 #define VS_MAGIC "VSHNSW01"
-#define VS_FORMAT_VERSION 1
+#define VS_FORMAT_VERSION 2
 #define ALIGN 64
 
 _Static_assert(sizeof(int) == sizeof(int32_t), "levels are stored as int32");
@@ -31,6 +32,7 @@ typedef struct {
     uint64_t off_vectors, off_levels, off_links0, off_upper_index, off_upper;
     uint64_t upper_len;        /* number of int32s in the upper section */
     uint64_t file_size;        /* total bytes, to catch truncated files */
+    uint64_t off_deleted;      /* version 2: one byte per node */
 } vs_file_header;
 
 static uint64_t align_up(uint64_t x) { return (x + ALIGN - 1) / ALIGN * ALIGN; }
@@ -49,8 +51,18 @@ static int write_all(const void *ptr, size_t size, size_t count, FILE *f) {
     return count == 0 || fwrite(ptr, size, count, f) == count;
 }
 
+static int save_locked(const vs_hnsw *h, const char *path);
+
 int vs_hnsw_save(const vs_hnsw *h, const char *path) {
     if (!h || !path) return -1;
+    /* Read lock: searches may continue while saving, adds and deletes wait. */
+    pthread_rwlock_rdlock((pthread_rwlock_t *)&h->lock);
+    int rc = save_locked(h, path);
+    pthread_rwlock_unlock((pthread_rwlock_t *)&h->lock);
+    return rc;
+}
+
+static int save_locked(const vs_hnsw *h, const char *path) {
     uint64_t n = h->n, upper_len = 0;
     for (uint64_t i = 0; i < n; i++) upper_len += (uint64_t)h->levels[i] * (uint64_t)(h->M + 1);
 
@@ -71,7 +83,8 @@ int vs_hnsw_save(const vs_hnsw *h, const char *path) {
     hd.off_upper_index = align_up(hd.off_links0 + n * (hd.M0 + 1) * sizeof(int32_t));
     hd.off_upper = align_up(hd.off_upper_index + n * sizeof(int64_t));
     hd.upper_len = upper_len;
-    hd.file_size = hd.off_upper + upper_len * sizeof(int32_t);
+    hd.off_deleted = align_up(hd.off_upper + upper_len * sizeof(int32_t));
+    hd.file_size = hd.off_deleted + n;
 
     /* Write next to the target, then rename: readers see the old file or the new one, never half. */
     size_t plen = strlen(path);
@@ -101,6 +114,7 @@ int vs_hnsw_save(const vs_hnsw *h, const char *path) {
         size_t cnt = (size_t)h->levels[i] * (size_t)(h->M + 1);
         if (cnt) ok = fwrite(h->upper[i], sizeof(int32_t), cnt, f) == cnt;
     }
+    ok = ok && pad_to(f, hd.off_deleted) == 0 && write_all(h->deleted, 1, n, f);
     ok = ok && fflush(f) == 0 && fsync(fileno(f)) == 0;   /* on disk before the rename */
     ok = (fclose(f) == 0) && ok;
     if (ok) ok = rename(tmp, path) == 0;
@@ -142,14 +156,18 @@ vs_hnsw *vs_hnsw_load(const char *path) {
             && fits(hd->off_links0, n * (hd->M0 + 1) * sizeof(int32_t), size)
             && fits(hd->off_upper_index, n * sizeof(int64_t), size)
             && fits(hd->off_upper, hd->upper_len * sizeof(int32_t), size)
+            && fits(hd->off_deleted, n, size)
             && hd->off_vectors % ALIGN == 0 && hd->off_levels % ALIGN == 0
             && hd->off_links0 % ALIGN == 0 && hd->off_upper_index % ALIGN == 0
             && hd->off_upper % ALIGN == 0;
 
     vs_hnsw *h = ok ? calloc(1, sizeof *h) : NULL;
-    if (h) h->upper = n ? calloc(n, sizeof(int32_t *)) : NULL;
+    if (h) {
+        vs_lock_init(&h->lock);
+        h->upper = n ? calloc(n, sizeof(int32_t *)) : NULL;
+    }
     if (!h || (n && !h->upper)) {
-        if (h) free(h);
+        if (h) { pthread_rwlock_destroy(&h->lock); free(h); }
         munmap(base, size);
         return NULL;
     }
@@ -165,6 +183,11 @@ vs_hnsw *vs_hnsw_load(const char *path) {
     h->vectors = (float *)(b + hd->off_vectors);
     h->levels = (int *)(b + hd->off_levels);
     h->links0 = (int32_t *)(b + hd->off_links0);
+    h->deleted = (uint8_t *)(b + hd->off_deleted);
+    for (uint64_t i = 0; ok && i < n; i++) {
+        if (h->deleted[i] > 1) ok = 0;            /* flags must be exactly 0 or 1 */
+        h->n_deleted += h->deleted[i];
+    }
     h->mapped = 1;
     h->map_base = base;
     h->map_len = size;

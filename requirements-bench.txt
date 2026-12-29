@@ -1,0 +1,4 @@
+# Benchmarks (bench/sweep.sh, compare_hnswlib.py, plot.py):  pip install -r requirements-bench.txt
+-r requirements.txt
+hnswlib
+matplotlib

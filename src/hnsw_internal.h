@@ -3,6 +3,7 @@
 #ifndef VS_HNSW_INTERNAL_H
 #define VS_HNSW_INTERNAL_H
 
+#include <pthread.h>
 #include "vs.h"
 
 /* Growable binary min-heap: candidates to explore, nearest on top. */
@@ -26,6 +27,12 @@ struct vs_hnsw {
     minheap cand;
     vs_topk W;
     vs_result *cands;
+    /* Deletes (Day 5): a deleted node stays in the graph so search can pass through it,
+     * but it is never returned. 1 byte per node. */
+    uint8_t *deleted;
+    size_t n_deleted;
+    /* Many searches at once (read lock), or one add/delete at a time (write lock). */
+    pthread_rwlock_t lock;
     /* Set when the index was loaded with mmap (persist.c): arrays point into the file. */
     int mapped;
     void *map_base;
@@ -42,5 +49,8 @@ struct vs_scratch {
     float *qn;
     int qn_cap;
 };
+
+/* Writer-preferring reader-writer lock (hnsw.c). */
+void vs_lock_init(pthread_rwlock_t *lock);
 
 #endif

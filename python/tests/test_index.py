@@ -107,3 +107,46 @@ def test_close_and_context_manager(data):
         idx.add(base[:10])
     with pytest.raises(ValueError):
         idx.search(queries[0])
+
+
+def test_delete(data):
+    base, queries = data
+    idx = Index(dim=32)
+    idx.add(base)
+    idx.delete(range(0, len(base), 2))           # every even id
+    assert idx.deleted_count == len(base) // 2 and idx.is_deleted(0) and not idx.is_deleted(1)
+    ids, _ = idx.search(queries, k=10)
+    assert np.all(ids % 2 == 1), "deleted ids never come back"
+    with pytest.raises(KeyError):
+        idx.delete(len(base) + 5)
+
+
+def test_filter_mask_and_ids(data):
+    base, queries = data
+    idx = Index(dim=32)
+    idx.add(base)
+    rng = np.random.default_rng(1)
+    for share in (0.2, 0.005):                   # graph path and exact-scan path
+        mask = rng.random(len(base)) < share
+        ids, _ = idx.search(queries[:20], k=5, ef=200, allow=mask)
+        assert np.all(mask[ids[ids >= 0]]), "every result passes the filter"
+        truth = brute_force(base[mask], queries[:20], 5)
+        allowed_ids = np.flatnonzero(mask)
+        assert recall(ids, allowed_ids[truth]) > 0.9
+    ids, _ = idx.search(queries[0], k=3, allow=[10, 20, 30])
+    assert sorted(ids.tolist()) == [10, 20, 30]
+
+
+def test_writable_load(tmp_path, data):
+    base, queries = data
+    idx = Index(dim=32)
+    idx.add(base[:1000])
+    idx.delete([1, 2])
+    idx.save(tmp_path / "w.vsi")
+    w = Index.load(tmp_path / "w.vsi", writable=True)
+    assert not w.readonly and len(w) == 1000 and w.deleted_count == 2
+    assert w.add(base[1000:1010]).tolist() == list(range(1000, 1010))
+    w.delete(5)
+    ro = Index.load(tmp_path / "w.vsi")
+    with pytest.raises(RuntimeError):
+        ro.delete(5)

@@ -1,0 +1,6 @@
+# Library + service + tests:  pip install -r requirements.txt
+numpy
+pytest
+fastapi
+uvicorn
+httpx

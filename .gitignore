@@ -10,3 +10,7 @@ __pycache__/
 *.vsi
 *.vsi.tmp
 .pytest_cache/
+vsdata/
+*.db
+*.db-wal
+*.db-shm

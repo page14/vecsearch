@@ -110,4 +110,24 @@ int vs_hnsw_add_batch(vs_hnsw *h, const float *vecs, size_t n, int64_t *ids_out)
 int vs_hnsw_search_batch_ids(const vs_hnsw *h, const float *queries, size_t nq, int k, int ef,
                              int64_t *ids_out, float *dists_out, int n_threads);
 
+/* ---------- deletes and filters (Day 5) ---------- */
+/* Marks id deleted: it stays in the graph (so search can pass through it) but is never
+ * returned. Returns 0 on success (also if already deleted), -1 for a bad id or read-only index. */
+int    vs_hnsw_delete(vs_hnsw *h, int64_t id);
+int    vs_hnsw_is_deleted(const vs_hnsw *h, int64_t id);
+size_t vs_hnsw_deleted_count(const vs_hnsw *h);
+/* Search that only returns ids whose bit is set in `allow` (allow_words 64-bit words; ids
+ * beyond it are not allowed). allow = NULL means no filter. Very selective filters (under 2%
+ * of nodes) switch to an exact scan of the allowed ids. */
+int vs_hnsw_search_filtered(const vs_hnsw *h, const float *query, int k, int ef,
+                            const uint64_t *allow, size_t allow_words,
+                            vs_result *out, vs_scratch *s);
+/* Same, writing ids and distances to two arrays of k (missing results: id -1). Returns found. */
+int vs_hnsw_search_filtered_ids(const vs_hnsw *h, const float *query, int k, int ef,
+                                const uint64_t *allow, size_t allow_words,
+                                int64_t *ids_out, float *dists_out, vs_scratch *s);
+/* Loads a saved index into ordinary memory so it accepts adds and deletes (a server needs
+ * this). seed picks the random levels of nodes added later. NULL if the file is bad. */
+vs_hnsw *vs_hnsw_load_writable(const char *path, uint64_t seed);
+
 #endif

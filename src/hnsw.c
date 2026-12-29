@@ -1,6 +1,6 @@
 /* HNSW approximate nearest-neighbor index (Malkov & Yashunin, 2016).
  * Every vector is a graph node; search walks greedily from a sparse top level down to level 0. */
-#define _POSIX_C_SOURCE 200809L   /* for sysconf() */
+#define _GNU_SOURCE   /* sysconf(), and the writer-preferring rwlock option on Linux */
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -43,6 +43,19 @@ int vs_random_level(uint64_t *state, double mL) {
     return (int)floor(-log(rand_unit(state)) * mL);
 }
 
+/* Writer-preferring lock: once an add or delete is waiting, new searches queue behind it.
+ * glibc's default lets readers keep jumping ahead, so a steady stream of searches would
+ * starve writers forever (tests/test_concurrent.c hangs with the default lock). */
+void vs_lock_init(pthread_rwlock_t *lock) {
+    pthread_rwlockattr_t attr;
+    pthread_rwlockattr_init(&attr);
+#ifdef __GLIBC__
+    pthread_rwlockattr_setkind_np(&attr, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
+#endif
+    pthread_rwlock_init(lock, &attr);
+    pthread_rwlockattr_destroy(&attr);
+}
+
 vs_hnsw *vs_hnsw_create(int dim, vs_metric metric, int M, int ef_construction, uint64_t seed) {
     if (dim <= 0 || M < 2 || ef_construction < 1) return NULL;
     vs_hnsw *h = calloc(1, sizeof *h);
@@ -56,9 +69,11 @@ vs_hnsw *vs_hnsw_create(int dim, vs_metric metric, int M, int ef_construction, u
     h->entry_point = -1;
     h->max_level = -1;
     h->rng = seed ? seed : 0x9E3779B97F4A7C15ULL;
+    vs_lock_init(&h->lock);
     h->cands = malloc(sizeof(vs_result) * (size_t)ef_construction);
     if (!h->cands || vs_topk_init(&h->W, ef_construction)) {
         free(h->cands);
+        pthread_rwlock_destroy(&h->lock);
         free(h);
         return NULL;
     }
@@ -72,6 +87,7 @@ void vs_hnsw_free(vs_hnsw *h) {
         munmap(h->map_base, h->map_len);
         free(h->upper);
     } else {
+        free(h->deleted);
         for (size_t i = 0; i < h->n; i++) free(h->upper[i]);
         free(h->upper);
         free(h->links0);
@@ -82,10 +98,22 @@ void vs_hnsw_free(vs_hnsw *h) {
     free(h->cand.items);
     vs_topk_free(&h->W);
     free(h->cands);
+    pthread_rwlock_destroy(&h->lock);
     free(h);
 }
 
-size_t vs_hnsw_size(const vs_hnsw *h) { return h ? h->n : 0; }
+/* The lock is part of the index's bookkeeping, not its contents, so const functions may take it. */
+#define RDLOCK(h) pthread_rwlock_rdlock((pthread_rwlock_t *)&(h)->lock)
+#define WRLOCK(h) pthread_rwlock_wrlock((pthread_rwlock_t *)&(h)->lock)
+#define UNLOCK(h) pthread_rwlock_unlock((pthread_rwlock_t *)&(h)->lock)
+
+size_t vs_hnsw_size(const vs_hnsw *h) {
+    if (!h) return 0;
+    RDLOCK(h);
+    size_t n = h->n;
+    UNLOCK(h);
+    return n;
+}
 
 /* Grow every per-node array together so they always have the same capacity. */
 static int reserve(vs_hnsw *h, size_t need) {
@@ -105,6 +133,10 @@ static int reserve(vs_hnsw *h, size_t need) {
     int32_t **up = realloc(h->upper, cap * sizeof(int32_t *));
     if (!up) return -1;
     h->upper = up;
+    uint8_t *del = realloc(h->deleted, cap);
+    if (!del) return -1;
+    memset(del + h->cap, 0, cap - h->cap);       /* new slots: not deleted */
+    h->deleted = del;
     if (vs_visited_grow(&h->visited, cap)) return -1;
 
     h->cap = cap;
@@ -161,16 +193,34 @@ static int64_t greedy_search(const vs_hnsw *h, const float *q, int64_t cur, floa
     return cur;
 }
 
+/* Filter used by query-time search: NULL means "return any live node". */
+typedef struct {
+    const uint64_t *allow;    /* bitset: bit i set = node i may be returned */
+    size_t words;             /* length of allow in 64-bit words; ids past it are not allowed */
+} vs_filter;
+
+/* May node id appear in results? Deleted nodes never; others only if the filter allows them. */
+static inline int returnable(const vs_hnsw *h, const vs_filter *f, int64_t id) {
+    if (h->deleted[id]) return 0;
+    if (!f || !f->allow) return 1;
+    size_t w = (size_t)id >> 6;
+    return w < f->words && ((f->allow[w] >> (id & 63)) & 1);
+}
+
 /* Best-first search on one level (Algorithm 2). `results` must be empty with capacity ef;
  * on return it holds the ef nearest nodes found. `cand` is a reusable candidate heap.
+ * With `f` (query time), every node is still explored, so search can pass through deleted
+ * or filtered-out nodes, but only returnable ones enter `results`. Insert passes f = NULL
+ * and check = 0, so new nodes link to every nearby node, deleted or not.
  * Returns 0, or -1 if out of memory. */
 static int search_layer(const vs_hnsw *h, const float *q, int64_t entry, float entry_dist,
-                        int level, vs_visited *vis, minheap *cand, vs_topk *results) {
+                        int level, vs_visited *vis, minheap *cand, vs_topk *results,
+                        const vs_filter *f, int check) {
     cand->size = 0;
     vs_visited_reset(vis);
     vs_visited_test_and_set(vis, entry);
     if (mh_push(cand, entry, entry_dist)) return -1;
-    vs_topk_push(results, entry, entry_dist);
+    if (!check || returnable(h, f, entry)) vs_topk_push(results, entry, entry_dist);
 
     while (cand->size > 0) {
         vs_result c = mh_pop(cand);
@@ -188,7 +238,8 @@ static int search_layer(const vs_hnsw *h, const float *q, int64_t entry, float e
             float d = dist(h, q, e);
             if (results->size < results->cap || d < results->items[0].dist) {
                 if (mh_push(cand, e, d)) return -1;
-                vs_topk_push(results, e, d);      /* evicts the worst when full */
+                if (!check || returnable(h, f, e))
+                    vs_topk_push(results, e, d);  /* evicts the worst when full */
             }
         }
     }
@@ -248,8 +299,8 @@ static int connect(vs_hnsw *h, int64_t base, int64_t newid, int level) {
     return 0;
 }
 
-int64_t vs_hnsw_add(vs_hnsw *h, const float *vec) {
-    if (!h || !vec || h->mapped) return -1;       /* a loaded (mmap) index is read-only */
+static int64_t add_locked(vs_hnsw *h, const float *vec) {
+    if (h->mapped) return -1;                     /* a loaded (mmap) index is read-only */
     if (reserve(h, h->n + 1)) return -1;
 
     int64_t id = (int64_t)h->n;
@@ -281,7 +332,7 @@ int64_t vs_hnsw_add(vs_hnsw *h, const float *vec) {
 
     int top = L < h->max_level ? L : h->max_level;
     for (int lev = top; lev >= 0; lev--) {
-        if (search_layer(h, v, cur, cur_d, lev, &h->visited, &h->cand, &h->W)) return -1;
+        if (search_layer(h, v, cur, cur_d, lev, &h->visited, &h->cand, &h->W, NULL, 0)) return -1;
         int nc = vs_topk_drain(&h->W, h->cands);  /* nearest first; W is empty again */
 
         int32_t *mine = links_of(h, id, lev);
@@ -300,7 +351,43 @@ int64_t vs_hnsw_add(vs_hnsw *h, const float *vec) {
     return id;
 }
 
-int vs_hnsw_check(const vs_hnsw *h) {
+int64_t vs_hnsw_add(vs_hnsw *h, const float *vec) {
+    if (!h || !vec) return -1;
+    WRLOCK(h);                                    /* waits for running searches to finish */
+    int64_t id = add_locked(h, vec);
+    UNLOCK(h);
+    return id;
+}
+
+int vs_hnsw_delete(vs_hnsw *h, int64_t id) {
+    if (!h) return -1;
+    WRLOCK(h);
+    int rc = -1;
+    if (!h->mapped && id >= 0 && (size_t)id < h->n) {
+        if (!h->deleted[id]) { h->deleted[id] = 1; h->n_deleted++; }
+        rc = 0;
+    }
+    UNLOCK(h);
+    return rc;
+}
+
+int vs_hnsw_is_deleted(const vs_hnsw *h, int64_t id) {
+    if (!h) return 0;
+    RDLOCK(h);
+    int d = id >= 0 && (size_t)id < h->n && h->deleted[id];
+    UNLOCK(h);
+    return d;
+}
+
+size_t vs_hnsw_deleted_count(const vs_hnsw *h) {
+    if (!h) return 0;
+    RDLOCK(h);
+    size_t c = h->n_deleted;
+    UNLOCK(h);
+    return c;
+}
+
+static int check_locked(const vs_hnsw *h) {
     for (size_t i = 0; i < h->n; i++) {
         for (int lev = 0; lev <= h->levels[i]; lev++) {
             const int32_t *l = links_of(h, (int64_t)i, lev);
@@ -319,6 +406,13 @@ int vs_hnsw_check(const vs_hnsw *h) {
     return 0;
 }
 
+int vs_hnsw_check(const vs_hnsw *h) {
+    RDLOCK(h);
+    int rc = check_locked(h);
+    UNLOCK(h);
+    return rc;
+}
+
 /* ---------- query ---------- */
 
 vs_scratch *vs_scratch_create(void) { return calloc(1, sizeof(vs_scratch)); }
@@ -333,9 +427,12 @@ void vs_scratch_free(vs_scratch *s) {
     free(s);
 }
 
-int vs_hnsw_search_scratch(const vs_hnsw *h, const float *query, int k, int ef,
-                           vs_result *out, vs_scratch *s) {
-    if (!h || !query || !out || !s || k <= 0) return -1;
+/* Below this share of allowed nodes, scanning just the allowed ones beats walking the graph,
+ * which would wade through mostly filtered-out nodes. 2% is a rule of thumb, not yet tuned. */
+#define FILTER_BRUTE_FORCE_SHARE 0.02
+
+static int search_locked(const vs_hnsw *h, const float *query, int k, int ef,
+                         const vs_filter *f, vs_result *out, vs_scratch *s) {
     if (h->entry_point < 0) return 0;
     if (ef < k) ef = k;
 
@@ -365,11 +462,32 @@ int vs_hnsw_search_scratch(const vs_hnsw *h, const float *query, int k, int ef,
         q = s->qn;
     }
 
+    /* Very selective filter: exact scan over the allowed ids only. */
+    if (f && f->allow) {
+        size_t words = f->words, need = (h->n + 63) / 64, allowed = 0;
+        if (words > need) words = need;
+        for (size_t w = 0; w < words; w++) allowed += (size_t)__builtin_popcountll(f->allow[w]);
+        if ((double)allowed <= FILTER_BRUTE_FORCE_SHARE * (double)h->n) {
+            for (size_t w = 0; w < words; w++) {
+                uint64_t bits = f->allow[w];
+                while (bits) {
+                    int64_t id = (int64_t)(w * 64 + (size_t)__builtin_ctzll(bits));
+                    bits &= bits - 1;                 /* clear the lowest set bit */
+                    if ((size_t)id < h->n && !h->deleted[id]) vs_topk_push(&s->W, id, dist(h, q, id));
+                }
+            }
+            int nw = vs_topk_drain(&s->W, s->all);
+            int got = nw < k ? nw : k;
+            memcpy(out, s->all, sizeof(vs_result) * (size_t)got);
+            return got;
+        }
+    }
+
     int64_t cur = h->entry_point;
     float cur_d = dist(h, q, cur);
     for (int lev = h->max_level; lev > 0; lev--)
         cur = greedy_search(h, q, cur, &cur_d, lev);
-    if (search_layer(h, q, cur, cur_d, 0, &s->vis, &s->cand, &s->W)) {
+    if (search_layer(h, q, cur, cur_d, 0, &s->vis, &s->cand, &s->W, f, 1)) {
         s->W.size = 0;
         return -1;
     }
@@ -377,6 +495,22 @@ int vs_hnsw_search_scratch(const vs_hnsw *h, const float *query, int k, int ef,
     int got = nw < k ? nw : k;
     memcpy(out, s->all, sizeof(vs_result) * (size_t)got);
     return got;
+}
+
+int vs_hnsw_search_filtered(const vs_hnsw *h, const float *query, int k, int ef,
+                            const uint64_t *allow, size_t allow_words,
+                            vs_result *out, vs_scratch *s) {
+    if (!h || !query || !out || !s || k <= 0) return -1;
+    vs_filter f = {allow, allow_words};
+    RDLOCK(h);                                    /* many searches may hold this at once */
+    int got = search_locked(h, query, k, ef, allow ? &f : NULL, out, s);
+    UNLOCK(h);
+    return got;
+}
+
+int vs_hnsw_search_scratch(const vs_hnsw *h, const float *query, int k, int ef,
+                           vs_result *out, vs_scratch *s) {
+    return vs_hnsw_search_filtered(h, query, k, ef, NULL, 0, out, s);
 }
 
 int vs_hnsw_search(const vs_hnsw *h, const float *query, int k, int ef, vs_result *out) {
@@ -475,4 +609,54 @@ int vs_hnsw_search_batch_ids(const vs_hnsw *h, const float *queries, size_t nq, 
     }
     free(res);
     return rc;
+}
+
+int vs_hnsw_search_filtered_ids(const vs_hnsw *h, const float *query, int k, int ef,
+                                const uint64_t *allow, size_t allow_words,
+                                int64_t *ids_out, float *dists_out, vs_scratch *s) {
+    if (!ids_out || !dists_out || k <= 0) return -1;
+    vs_result buf[256];
+    vs_result *res = k <= 256 ? buf : malloc(sizeof(vs_result) * (size_t)k);
+    if (!res) return -1;
+    int got = vs_hnsw_search_filtered(h, query, k, ef, allow, allow_words, res, s);
+    for (int j = 0; j < k; j++) {
+        ids_out[j] = j < got ? res[j].id : -1;
+        dists_out[j] = j < got ? res[j].dist : INFINITY;
+    }
+    if (res != buf) free(res);
+    return got;
+}
+
+/* ---------- writable load (Day 5) ---------- */
+
+/* Load a saved index and copy it into ordinary memory, so it accepts adds and deletes.
+ * Slower than vs_hnsw_load (it reads the whole file), but a server needs to keep writing. */
+vs_hnsw *vs_hnsw_load_writable(const char *path, uint64_t seed) {
+    vs_hnsw *g = vs_hnsw_load(path);
+    if (!g) return NULL;
+    vs_hnsw *h = vs_hnsw_create(g->dim, g->metric, g->M, g->ef_construction,
+                                seed ^ (uint64_t)g->n);   /* fresh levels for future adds */
+    if (!h || reserve(h, g->n ? g->n : 1)) { vs_hnsw_free(h); vs_hnsw_free(g); return NULL; }
+    size_t n = g->n;
+    memcpy(h->vectors, g->vectors, n * (size_t)g->dim * sizeof(float));
+    memcpy(h->levels, g->levels, n * sizeof(int));
+    memcpy(h->links0, g->links0, n * (size_t)(g->M0 + 1) * sizeof(int32_t));
+    memcpy(h->deleted, g->deleted, n);
+    int ok = 1;
+    for (size_t i = 0; i < n; i++) {
+        h->upper[i] = NULL;
+        if (g->levels[i] > 0) {
+            size_t cnt = (size_t)g->levels[i] * (size_t)(g->M + 1);
+            h->upper[i] = malloc(cnt * sizeof(int32_t));
+            if (!h->upper[i]) { ok = 0; h->n = i; break; }   /* free only what exists */
+            memcpy(h->upper[i], g->upper[i], cnt * sizeof(int32_t));
+        }
+        h->n = i + 1;
+    }
+    h->entry_point = g->entry_point;
+    h->max_level = g->max_level;
+    h->n_deleted = g->n_deleted;
+    vs_hnsw_free(g);
+    if (!ok) { vs_hnsw_free(h); return NULL; }
+    return h;
 }
