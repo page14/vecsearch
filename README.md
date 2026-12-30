@@ -108,6 +108,6 @@ make pytest    # Python bindings, service and demo
 - Vectors added since the last snapshot are lost if the service crashes.
 - Tested up to 100,000 vectors, not millions.
 
-## How it was built
+## Credits
 
-Built in December 2026 with heavy use of an AI assistant (Claude), which wrote most of the code. The HNSW algorithm is from [Malkov and Yashunin](https://arxiv.org/abs/1603.09320). The paragraphs and questions are from [SQuAD](https://rajpurkar.github.io/SQuAD-explorer/) (CC BY-SA 4.0).
+The HNSW algorithm is from [Malkov and Yashunin](https://arxiv.org/abs/1603.09320). The paragraphs and questions are from [SQuAD](https://rajpurkar.github.io/SQuAD-explorer/) (CC BY-SA 4.0).
