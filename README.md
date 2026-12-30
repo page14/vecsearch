@@ -49,6 +49,14 @@ ollama pull llama3.2:3b
 PYTHONPATH=python:. python3 -m rag.answer "What instrument did Chopin play?"
 ```
 
+Leave out the question to keep asking. Real replies from Llama 3.2 3B, with the paragraph it cited in brackets:
+
+| Question | Answer |
+| --- | --- |
+| What instrument did Chopin play? | Chopin played the piano. [2] |
+| What did Beyonce release in 2003? | Beyoncé released her debut album, Dangerously in Love, in 2003. [5] |
+| What is the best pizza in Hamilton? | I couldn't find any information about Hamilton in the provided passages. |
+
 ## Results
 
 Measured on a 20-thread PC running Ubuntu under WSL2.

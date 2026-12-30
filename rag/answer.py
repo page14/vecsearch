@@ -16,7 +16,7 @@ from pathlib import Path
 from rag.embed import EMBEDDERS
 from vecsearch import Index
 
-SYSTEM = ("Answer the question using only the numbered passages. Cite the passage you used "
+SYSTEM = ("Answer the question directly, in your own words, using only the numbered passages. Do not just quote a passage. Cite the passage you used "
           "like [1]. If the passages do not contain the answer, say you could not find it. "
           "Keep it to one or two sentences.")
 
